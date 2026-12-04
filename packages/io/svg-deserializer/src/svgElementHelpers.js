@@ -4,6 +4,16 @@ const { pxPmm } = require('./constants')
 const svgCore = (obj, element) => {
   if ('id' in element) { obj.id = element.id }
   if ('position' in element) { obj.position = element.position }
+  // the clip-path reference is a presentation attribute on shapes and groups;
+  // keep it on the object so the geometry stage can apply the window
+  if ('clip-path' in element) {
+    obj.clipPath = element['clip-path']
+  } else {
+    const clipPath = cssStyle(element, 'clip-path')
+    if (clipPath) {
+      obj.clipPath = clipPath
+    }
+  }
 }
 
 const svgPresentation = (obj, element) => {
@@ -299,6 +309,23 @@ const svgGroup = (element) => {
 }
 
 //
+// Convert the CLIPPATH element into a window definition.
+// A clipPath is never rendered itself; its child shapes are collected and
+// used to cut the elements/groups that reference it via clip-path="url(#id)".
+//
+const svgClipPath = (element) => {
+  const obj = { type: 'clipPath', objects: [] }
+  // clipPathUnits defaults to userSpaceOnUse (the coordinates of the
+  // referencing element's user system); only record an explicit value
+  if ('clipPathUnits' in element) {
+    obj.clipPathUnits = element.clipPathUnits
+  }
+  // core attributes (id, position) plus any clip-path attribute
+  svgCore(obj, element)
+  return obj
+}
+
+//
 // Convert the PATH element into object representation
 //
 const svgPath = (element) => {
@@ -456,6 +483,7 @@ module.exports = {
   svgPolyline,
   svgPolygon,
   svgGroup,
+  svgClipPath,
   svgPath,
   svgUse
 }

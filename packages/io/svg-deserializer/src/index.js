@@ -19,9 +19,10 @@ const { ensureString } = require('@jscad/io-utils')
 const version = require('../package.json').version
 
 const { cagLengthX, cagLengthY, svgColorForTarget } = require('./helpers')
-const { svgSvg, svgRect, svgCircle, svgGroup, svgLine, svgPath, svgEllipse, svgPolygon, svgPolyline, svgUse } = require('./svgElementHelpers')
+const { svgSvg, svgRect, svgCircle, svgGroup, svgLine, svgPath, svgEllipse, svgPolygon, svgPolyline, svgUse, svgClipPath } = require('./svgElementHelpers')
 const shapesMapGeometry = require('./shapesMapGeometry')
 const shapesMapJscad = require('./shapesMapJscad')
+const { clipReferenceId, clipGeometry } = require('./clipPath')
 
 /**
  * Deserializer of SVG source data to JSCAD geometries.
@@ -144,6 +145,10 @@ const svgDefs = [] // defined objects
 let svgInDefs = false // svg DEFS element in process
 let svgObj // svg in object form
 let svgUnitsPmm = [1, 1]
+// clipPath definitions by id for the SVG document currently being parsed,
+// plus the stack of clipPath / nested group containers receiving child shapes
+let svgClipPaths = {}
+let svgClipStack = []
 
 /*
  * Convert the given group (of objects) into geometries
@@ -212,6 +217,24 @@ const objectify = (options, group) => {
           const x = cagLengthX(translateAttribute.translate[0], svgUnitsPmm, svgUnitsX)
           const y = (0 - cagLengthY(translateAttribute.translate[1], svgUnitsPmm, svgUnitsY))
           shape = transforms.translate([x, y, 0], shape)
+        }
+      }
+      // apply the clip-path window carried by this element or group.
+      // A group's clip is applied to each child geometry returned by the
+      // recursive objectify, so group windows and the element's own window
+      // compose as an intersection chain (nested clips).
+      const clipId = clipReferenceId(obj)
+      if (clipId !== null) {
+        const clipDefinition = svgClipPaths[clipId]
+        if (clipDefinition) {
+          shape = clipGeometry(shape, clipDefinition, params, (clipPathObject) => {
+            // map the window's child shapes with the same geometry pipeline
+            const clipShapes = []
+            for (const clipChild of clipPathObject.objects) {
+              clipShapes.push(...toArray(shapesMapGeometry(clipChild, objectify, params)))
+            }
+            return clipShapes
+          })
         }
       }
       const color = svgColorForTarget(target, obj)
@@ -327,6 +350,9 @@ const codify = (options, group) => {
 }
 
 const createSvgParser = (src, pxPmm) => {
+  // reset the clip window state for this document; parsing is synchronous
+  svgClipPaths = {}
+  svgClipStack = []
   // create a parser for the XML
   const parser = new saxes.SaxesParser()
   if (pxPmm !== undefined && pxPmm > parser.pxPmm) {
@@ -350,6 +376,7 @@ const createSvgParser = (src, pxPmm) => {
       POLYGON: svgPolygon,
       PATH: svgPath,
       USE: svgUse,
+      CLIPPATH: svgClipPath,
       DEFS: () => { svgInDefs = true; return undefined },
       DESC: () => undefined, // ignored by design
       TITLE: () => undefined, // ignored by design
@@ -372,7 +399,24 @@ const createSvgParser = (src, pxPmm) => {
       if ('id' in obj) {
         svgObjects[obj.id] = obj
       }
-      if (obj.type === 'svg') {
+      if (obj.type === 'clipPath') {
+        // register the window definition and collect its child shapes
+        if (obj.id) {
+          svgClipPaths[obj.id] = obj
+        }
+        svgClipStack.push(obj)
+      } else if (svgClipStack.length > 0) {
+        // content inside a clipPath: keep it with the window definition only,
+        // it must never be emitted as a separate printed shape
+        const clipContainer = svgClipStack[svgClipStack.length - 1]
+        if ('objects' in clipContainer) {
+          clipContainer.objects.push(obj)
+        }
+        // nested groups inside the clipPath collect their own children
+        if (obj.type === 'group') {
+          svgClipStack.push(obj)
+        }
+      } else if (obj.type === 'svg') {
         // initial SVG (group)
         svgGroups.push(obj)
         svgUnitsPmm = obj.unitsPmm
@@ -410,6 +454,19 @@ const createSvgParser = (src, pxPmm) => {
   })
 
   parser.on('closetag', (node) => {
+    const elementName = node.name.toUpperCase()
+
+    // A clipPath window (or a group nested inside one) is tracked on the
+    // clip stack only; closing it must not pop the regular svg/group stack.
+    if (elementName === 'CLIPPATH') {
+      svgClipStack.pop()
+      return
+    }
+    if (elementName === 'G' && svgClipStack.length > 0 && svgClipStack[svgClipStack.length - 1].type === 'group') {
+      svgClipStack.pop()
+      return
+    }
+
     const popGroup = () => {
       if (svgInDefs === true) {
         return svgDefs.pop()
@@ -425,7 +482,6 @@ const createSvgParser = (src, pxPmm) => {
       G: popGroup,
       undefined: () => { }
     }
-    const elementName = node.name.toUpperCase()
     const obj = objMap[elementName] ? objMap[elementName]() : undefined
 
     // check for completeness
