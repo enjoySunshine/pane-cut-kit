@@ -1,0 +1,7 @@
+{
+  "name": "pane-cut-kit",
+  "private": true,
+  "dependencies": {
+    "saxes": "6.0.0"
+  }
+}
